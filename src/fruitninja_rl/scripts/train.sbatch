@@ -22,6 +22,12 @@
 #   sbatch src/fruitninja_rl/scripts/train.sbatch --agent.resume True \
 #       --agent.load-run <run folder name> --agent.load-checkpoint 'model_.*' \
 #       --agent.max-iterations <remaining>
+#
+# Profiling with Nsight Systems: PROFILE=1 makes this a short profiling job.
+#   PROFILE=1 sbatch --time=00:30:00 src/fruitninja_rl/scripts/train.sbatch
+# Then, on the login node (with the module that provides nsys loaded):
+#   nsys stats --report nvtx_sum,nvtx_gpu_proj_sum logs/nsys/fruitninja_<jobid>.nsys-rep
+# or open the .nsys-rep file in the Nsight Systems GUI to see the timeline.
 
 #SBATCH --job-name=fruitninja-train
 #SBATCH --partition=mit_normal_gpu
@@ -99,4 +105,20 @@ if [[ "${WANDB_MODE:-}" == offline ]]; then
 fi
 
 # "$@" comes last, so your arguments win over the defaults.
-exec uv run python -m fruitninja_rl.scripts.train "${defaults[@]}" "$@"
+train=(-m fruitninja_rl.scripts.train "${defaults[@]}")
+if [[ "${PROFILE:-0}" == 1 ]]; then
+  # Nsight Systems CPU/GPU profile (annotations: src/fruitninja_rl/nsys_utils.py).
+  # Runs 25 iterations and records the last 20 (the first 5 are warmup). Writes
+  # logs/nsys/fruitninja_<jobid>.nsys-rep; see "Profiling with Nsight Systems" at the top.
+  command -v nsys >/dev/null || die "nsys not found. Load the CUDA module that provides it (module load ...)."
+  mkdir -p logs/nsys
+  train+=(--nsys --agent.max-iterations 25 --agent.run-name "nsys_${SLURM_JOB_ID}")
+  # Run the venv's python directly so nsys profiles it, not a uv wrapper process.
+  exec nsys profile \
+      --trace=cuda,nvtx,osrt \
+      --capture-range=cudaProfilerApi --capture-range-end=stop \
+      --force-overwrite=true \
+      --output "logs/nsys/fruitninja_${SLURM_JOB_ID}" \
+      .venv/bin/python "${train[@]}" "$@"
+fi
+exec uv run python "${train[@]}" "$@"

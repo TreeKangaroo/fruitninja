@@ -18,10 +18,21 @@ Common options:
   --agent.logger tensorboard       log locally instead of to wandb
   --agent.run-name my_experiment   wandb run name
   --help                           list every overridable field
+
+Nsight Systems CPU/GPU profiling (see fruitninja_rl/nsys_utils.py; on Slurm,
+PROFILE=1 sbatch train.sbatch does all of this):
+  nsys profile --trace=cuda,nvtx,osrt --capture-range=cudaProfilerApi \
+      --capture-range-end=stop -o logs/nsys/run \
+      .venv/bin/python -m fruitninja_rl.scripts.train --nsys --agent.max-iterations 25
+  --nsys                           add NVTX ranges and record only a window
+  --nsys-warmup-iters 5            iterations to skip before recording
+  --nsys-iters 20                  iterations to record
+  Videos default to off with --nsys, since rendering would distort the timeline.
 """
 
 import sys
 
+from fruitninja_rl import nsys_utils
 from fruitninja_rl.scripts._task_select import select_task
 
 from mjlab.scripts.train import main as mjlab_train
@@ -29,10 +40,13 @@ from mjlab.scripts.train import main as mjlab_train
 
 def main() -> None:
   select_task()
+  # Strip and apply --nsys* flags before mjlab parses sys.argv.
+  nsys_utils.setup_from_argv()
   # Record videos by default (uploaded to wandb by the logger). One video every
   # 2400 env steps = every 100 PPO iterations, matching save_interval.
-  # Explicit user flags win.
-  for flag, value in (("video", "True"), ("video-interval", "2400"), ("video-length", "500")):
+  # Not while profiling with --nsys. Explicit user flags win.
+  video = "False" if nsys_utils.is_enabled() else "True"
+  for flag, value in (("video", video), ("video-interval", "2400"), ("video-length", "500")):
     if not any(a.lstrip("-").replace("_", "-").split("=")[0] == flag for a in sys.argv):
       sys.argv += [f"--{flag}", value]
   mjlab_train()
