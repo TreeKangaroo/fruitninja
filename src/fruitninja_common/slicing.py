@@ -30,7 +30,7 @@ HIT_RADIUS = FRUIT_RADIUS  # [m]
 # reach under the action limits in slicing_env_cfg.py: a full-scale push from
 # the ready pose peaks at 1.05-1.43 m/s depending on direction. The reward's
 # speed shaping (rewards._slicing) also saturates at this value.
-MIN_BLADE_SPEED = 0.5  # [m/s]
+MIN_BLADE_SPEED = 1.5  # [m/s]
 
 
 def _norm(v):
