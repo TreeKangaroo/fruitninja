@@ -22,6 +22,7 @@ __all__ = [
   "slice_rate",
   "blade_speed",
   "fruits_in_air",
+  "intercept_time_total",
 ]
 
 
@@ -54,3 +55,14 @@ def blade_speed(env: ManagerBasedRlEnv) -> torch.Tensor:
 def fruits_in_air(env: ManagerBasedRlEnv) -> torch.Tensor:
   """Fruit currently in the air. With reduce="max": the episode's peak."""
   return get_fruit_pool(env, update=True).active.sum(1).float()
+
+
+def intercept_time_total(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Sum over the episode's sliced fruit of spawn-to-slice time [s, sim time].
+
+  Mean time to intercept = intercept_time_total / fruits_sliced (both are
+  averaged over envs by the logger, so the ratio is the mean over all sliced
+  fruit). A per-env mean is not logged because envs that slice nothing would
+  count as 0 s. For per-fruit distributions use scripts/profile_eval.py.
+  """
+  return get_fruit_pool(env, update=True).intercept_time_sum

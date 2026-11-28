@@ -205,6 +205,8 @@ def make_slicing_env_cfg(
     "slice_rate": MetricsTermCfg(func=mdp.slice_rate, reduce="last"),
     "peak_blade_speed": MetricsTermCfg(func=mdp.blade_speed, reduce="max"),
     "peak_fruits_in_air": MetricsTermCfg(func=mdp.fruits_in_air, reduce="max"),
+    # Spawn-to-slice time; divide by fruits_sliced for the mean time to intercept.
+    "intercept_time_total": MetricsTermCfg(func=mdp.intercept_time_total, reduce="last"),
   }
 
   return ManagerBasedRlEnvCfg(

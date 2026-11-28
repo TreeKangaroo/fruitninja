@@ -61,10 +61,14 @@ class FruitPool:
     self.active = torch.zeros(n, k, dtype=torch.bool, device=dev)  # in the air
     self.sliced = torch.zeros(n, k, dtype=torch.bool, device=dev)
     self.prev_fruit_pos = torch.zeros(n, k, 3, device=dev)
+    # Control steps since the fruit was released (time to intercept = age * step_dt).
+    self.age_steps = torch.zeros(n, k, dtype=torch.long, device=dev)
     # Per-episode counters, (envs,).
     self.spawned_count = torch.zeros(n, dtype=torch.long, device=dev)
     self.sliced_count = torch.zeros(n, dtype=torch.long, device=dev)
     self.missed_count = torch.zeros(n, dtype=torch.long, device=dev)
+    # Sum over this episode's sliced fruit of their spawn-to-slice time [s].
+    self.intercept_time_sum = torch.zeros(n, device=dev)
     # Blade state at the previous step. False right after a reset (no previous
     # step to compare to, so no cut can be detected on the first step).
     self.prev_blade_pos = torch.zeros(n, 3, device=dev)
@@ -73,6 +77,10 @@ class FruitPool:
     self.new_slices = torch.zeros(n, device=dev)  # fruit sliced this step
     self.new_misses = torch.zeros(n, device=dev)  # unsliced fruit that landed this step
     self.blade_speed = torch.zeros(n, device=dev)
+    # Per fruit (envs, slots): sliced this step, and if so its spawn-to-slice
+    # time [s] (0 elsewhere). Sim time, a multiple of step_dt.
+    self.new_hits = torch.zeros(n, k, dtype=torch.bool, device=dev)
+    self.new_intercept_times = torch.zeros(n, k, device=dev)
     # For reward shaping: the fruit that were in the air and unsliced at the
     # start of the step (mask), with their positions/velocities at the end of it.
     self.shaping_mask = torch.zeros(n, k, device=dev)  # float 0/1
@@ -89,6 +97,7 @@ class FruitPool:
     self.spawned_count[env_ids] = 0
     self.sliced_count[env_ids] = 0
     self.missed_count[env_ids] = 0
+    self.intercept_time_sum[env_ids] = 0.0
     self.has_prev[env_ids] = False
     for k in range(len(self.names)):
       self._park(env, k, env_ids)
@@ -145,6 +154,7 @@ class FruitPool:
       self.active[ids, k] = True
       self.sliced[ids, k] = False
       self.prev_fruit_pos[ids, k] = pos[sel]
+      self.age_steps[ids, k] = 0
     self.spawned_count[env_ids] += 1
 
   # Per-step bookkeeping: cut detection, landing, swapping cut fruit to their
@@ -155,6 +165,10 @@ class FruitPool:
     if self._updated_at == env.common_step_counter:
       return
     self._updated_at = env.common_step_counter
+
+    # One more control step has passed for every fruit in the air. (Spawns run
+    # after this in env.step, so a fruit is 1 step old at its first update.)
+    self.age_steps += self.active.long()
 
     pos = self.positions(env)
     vel = self.velocities(env)
@@ -181,6 +195,13 @@ class FruitPool:
     hit = cut & candidate & self.has_prev[:, None]
     self.new_slices = hit.sum(1).float()
     self.sliced_count += hit.sum(1)
+    # Time to intercept, at control-step resolution (the cut happened somewhere
+    # within the last step).
+    self.new_hits = hit
+    self.new_intercept_times = torch.where(
+      hit, self.age_steps.float() * env.step_dt, torch.zeros_like(pos[..., 0])
+    )
+    self.intercept_time_sum += self.new_intercept_times.sum(1)
 
     # Fruit that reached the floor (sliced or not) free their slot.
     floor = env.scene.env_origins[:, 2:3]
