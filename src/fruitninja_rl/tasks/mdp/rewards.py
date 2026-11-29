@@ -61,6 +61,10 @@ def _slicing(
   min_blade_speed: float,
   min_alignment: float,
   blade_axis: tuple[float, float, float],
+  use_alignment: bool = True,
+  use_intercept: bool = True,
+  use_speed: bool = True,
+  use_cut_bonus: bool = True,
 ) -> torch.Tensor:
   """(envs, slots): the slice-shaping score of each fruit, in [0, 2]; 0 for non-targets.
 
@@ -81,6 +85,10 @@ def _slicing(
   blade speed >= min_blade_speed) and alignment >= ``min_alignment``. The start
   of the step is reconstructed from the current positions and velocities
   (p_prev = p - v * step_dt).
+
+  Reward ablation switches: ``use_alignment`` / ``use_intercept`` /
+  ``use_speed`` = False replace that factor of ``dense`` with 1;
+  ``use_cut_bonus`` = False drops ``bonus``. All True = the full reward.
   """
   pool = get_fruit_pool(env, update=True)
   robot: Entity = env.scene[asset_cfg.name]
@@ -122,9 +130,15 @@ def _slicing(
   # The blade must be moving fast enough for a cut rather than a touch.
   speed = (blade_speed / min_blade_speed).clamp(0.0, 1.0)
 
-  dense = align * intercept * speed
-  success = cut & (cos_align >= min_alignment)
-  return (dense + success.float()) * pool.shaping_mask
+  ones = torch.ones_like(align)
+  dense = (
+    (align if use_alignment else ones)
+    * (intercept if use_intercept else ones)
+    * (speed if use_speed else ones)
+  )
+  if use_cut_bonus:
+    dense = dense + (cut & (cos_align >= min_alignment)).float()
+  return dense * pool.shaping_mask
 
 
 def ee_fruit_proximity(
@@ -142,11 +156,16 @@ def slice_object_reward(
   min_blade_speed: float = slicing.MIN_BLADE_SPEED,
   min_alignment: float = 0.7,  # alignment along the blade axes
   blade_axis: tuple[float, float, float] = (0.0, 0.0, 1.0),
+  use_alignment: bool = True,
+  use_intercept: bool = True,
+  use_speed: bool = True,
+  use_cut_bonus: bool = True,
 ) -> torch.Tensor:
   """Shaped reward for slicing through a fruit during this step: the best
   fruit's score from ``_slicing`` (alignment x interception x speed, plus 1 on a cut)."""
   return _slicing(
-    env, miss_std, asset_cfg, epsilon, min_blade_speed, min_alignment, blade_axis
+    env, miss_std, asset_cfg, epsilon, min_blade_speed, min_alignment, blade_axis,
+    use_alignment, use_intercept, use_speed, use_cut_bonus,
   ).max(dim=1).values
 
 
@@ -159,6 +178,10 @@ def staged_slice_reward(
   min_blade_speed: float = slicing.MIN_BLADE_SPEED,
   min_alignment: float = 0.7,
   blade_axis: tuple[float, float, float] = (0.0, 0.0, 1.0),
+  use_alignment: bool = True,
+  use_intercept: bool = True,
+  use_speed: bool = True,
+  use_cut_bonus: bool = True,
 ) -> torch.Tensor:
   """Staged reward per fruit: reach it, then slice it. Best fruit counts.
 
@@ -173,11 +196,13 @@ def staged_slice_reward(
   close without cutting earns at most 1 per step, while a real slice earns up
   to 3, so the policy cannot do as well by just hovering next to a fruit.
   Multiplying by ``reaching`` also keeps the slicing term from paying out far
-  from the fruit.
+  from the fruit. The ``use_*`` switches ablate parts of ``slicing`` (see
+  ``_slicing``).
   """
   reaching = _reaching(env, reaching_std, asset_cfg)
   slicing_term = _slicing(
-    env, miss_std, asset_cfg, epsilon, min_blade_speed, min_alignment, blade_axis
+    env, miss_std, asset_cfg, epsilon, min_blade_speed, min_alignment, blade_axis,
+    use_alignment, use_intercept, use_speed, use_cut_bonus,
   )
   return (reaching * (1.0 + slicing_term)).max(dim=1).values
 

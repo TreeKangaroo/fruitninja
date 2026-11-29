@@ -41,7 +41,7 @@ COMMON_ARGS = [
 ]
 LOG_ROOT = Path("logs/rsl_rl")
 EXPERIMENT = "iiwa_slice"  # rl_cfg.py experiment_name
-METRIC = "Episode_Metrics/slice_success"
+METRIC = "Episode_Metrics/slice_rate"
 
 
 def grid_points() -> list[dict[str, object]]:

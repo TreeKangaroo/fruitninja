@@ -155,6 +155,8 @@ def make_slicing_env_cfg(
   # the steps of an episode (500 in multi-fruit mode).
   rewards = {
     # Sparse task reward (proposal Sec. 3.2.2): once per fruit sliced.
+    # Weight 50 gives exactly +1 per slice (the 0/1 convention used by the
+    # sparse ablations in scripts/ablation.py).
     "slice": RewardTermCfg(func=mdp.slices_this_step, weight=500.0),
     # Penalty for every fruit that reaches the floor unsliced (-5 each).
     "fruit_missed": RewardTermCfg(func=mdp.fruits_missed_this_step, weight=-250.0),
@@ -168,6 +170,11 @@ def make_slicing_env_cfg(
         "reaching_std": 0.3,
         "miss_std": 0.3,
         "asset_cfg": _ee(),
+        # Reward-ablation switches (see mdp.rewards._slicing); all True = full.
+        "use_alignment": True,
+        "use_intercept": True,
+        "use_speed": True,
+        "use_cut_bonus": True,
       },
     ),
     # The two parts of staged_slice_reward on their own. Off by default (they
@@ -180,7 +187,15 @@ def make_slicing_env_cfg(
     "slice_object_reward": RewardTermCfg(
       func=mdp.slice_object_reward,
       weight=0.0,
-      params={"miss_std": 0.3, "asset_cfg": _ee()},
+      params={
+        "miss_std": 0.3,
+        "asset_cfg": _ee(),
+        # Reward-ablation switches (see mdp.rewards._slicing); all True = full.
+        "use_alignment": True,
+        "use_intercept": True,
+        "use_speed": True,
+        "use_cut_bonus": True,
+      },
     ),
     # Motion-quality regularizers.
     "action_rate_l2": RewardTermCfg(func=mdp.action_rate_l2, weight=-0.01),

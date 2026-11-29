@@ -123,6 +123,14 @@ uv run python -m fruitninja_rl.scripts.profile_eval \
 # % of fruit sliced vs. time since release, one line per checkpoint:
 uv run python -m fruitninja_rl.scripts.plot_success_vs_time logs/ablation/iters_*.json
 
+# Reward ablation (scripts/ablation.py): 14 variants x 3 seeds, same PPO settings
+# and budget. Each variant drops one reward term (the staged_slice_reward factors
+# via its use_* params), plus sparse 0/1 baselines with and without the regularizers.
+# Compared on Episode_Metrics/slice_rate, never on return.
+uv run python -m fruitninja_rl.scripts.ablation --list      # jobs and their overrides
+sbatch src/fruitninja_rl/scripts/ablation.sbatch            # all 42 runs on Slurm
+uv run python -m fruitninja_rl.scripts.ablation --collect   # curves + final table -> logs/ablation/
+
 tensorboard --logdir logs/rsl_rl   # or set logger="wandb" in rl_cfg.py
 ```
 
