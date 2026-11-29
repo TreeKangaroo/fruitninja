@@ -29,6 +29,7 @@ src/
     scripts/
       train.py, play.py         # thin wrappers around mjlab's train/play
       smoke_test.py             # scripted-policy sanity check
+      profile_eval.py           # time-to-intercept + computation profiling
 ```
 
 The task is found by mjlab through the `mjlab.tasks` entry point in
@@ -90,7 +91,9 @@ describes multi.
   position limits and joint velocity limits.
 - **Logged metrics** (`Episode_Metrics/*`, per episode): `slice_rate`
   (sliced / (sliced + missed)), `fruits_sliced`, `fruits_missed`,
-  `fruits_spawned`, `peak_fruits_in_air`, `peak_blade_speed`.
+  `fruits_spawned`, `peak_fruits_in_air`, `peak_blade_speed`,
+  `intercept_time_total` (sum of spawn-to-slice sim time over sliced fruit;
+  mean time to intercept = `intercept_time_total / fruits_sliced`).
 
 ## Usage
 
@@ -108,6 +111,17 @@ uv run python -m fruitninja_rl.scripts.play --viewer viser
 # Watch a trained policy in the browser (http://localhost:8080)
 uv run python -m fruitninja_rl.scripts.play --viewer viser \
     --checkpoint-file logs/rsl_rl/iiwa_slice/<run>/model_<N>.pt
+
+# Profile: per-fruit time to intercept (sim time) vs. computation (policy wall
+# time, FLOPs), end-to-end per fruit; optional torch.profiler trace. 1 env by default.
+uv run python -m fruitninja_rl.scripts.profile_eval \
+    --checkpoint-file logs/rsl_rl/iiwa_slice/<run>/model_<N>.pt --episodes 10 --flops \
+    [--torch-profile logs/profile] [--output logs/profile/rl.json]
+
+# Training-iterations ablation: profile_eval each checkpoint (model_10, model_100, ...)
+# with --num-envs 64 --episodes 192 --output logs/ablation/iters_<N>.json, then plot
+# % of fruit sliced vs. time since release, one line per checkpoint:
+uv run python -m fruitninja_rl.scripts.plot_success_vs_time logs/ablation/iters_*.json
 
 tensorboard --logdir logs/rsl_rl   # or set logger="wandb" in rl_cfg.py
 ```
