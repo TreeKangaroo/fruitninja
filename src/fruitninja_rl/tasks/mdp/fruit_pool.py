@@ -16,8 +16,19 @@ viewer rebuilds every mesh whenever a color changes.)
 
 The pool is a class-based *reset* event (``mdp.FruitPool``, named
 ``"fruit_pool"`` in the env cfg): calling it clears the env's state and spawns
-the first fruit. Later spawns come from the interval event ``spawn_fruit``.
-Rewards, observations and metrics find the instance with ``get_fruit_pool``.
+the first fruit. Later spawns come from the per-step event ``spawn_fruit``,
+which counts down each env's own gap (``spawn_interval_s`` scaled by the
+domain-randomized ``gap_scale``). Rewards, observations and metrics find the
+instance with ``get_fruit_pool``.
+
+Per-env parameters (fruit radius = hit radius, minimum blade speed, gap scale)
+come from the ``domain_rand`` event (``mdp.domain_rand``) when the env has one.
+
+Replay mode (``set_schedule``): instead of drawing throws at random, each env
+replays a fixed list of (step, start state) throws. The held-out test set
+(scripts/make_test_set.py) uses it so that every policy faces exactly the same
+fruit. Fruit fall to the floor whether or not they are cut, so which throws get
+skipped for lack of a free slot does not depend on the policy either.
 """
 
 from __future__ import annotations
@@ -27,13 +38,16 @@ from typing import TYPE_CHECKING
 import torch
 
 from fruitninja_common import slicing
-from fruitninja_common.fruit import FRUIT_RADIUS, FruitDropRange
+from fruitninja_common.fruit import SPAWN_INTERVAL_S, FruitDropRange
 
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
   from mjlab.managers.event_manager import EventTermCfg
 
 __all__ = ["FruitPool", "get_fruit_pool", "spawn_fruit"]
+
+# History kept for the delayed fruit observation: lags 0..HISTORY-1 policy steps.
+HISTORY = 9  # = domain_rand.MAX_LAG + 1
 
 POOL_TERM_NAME = "fruit_pool"
 PARK_HEIGHT = -5.0  # [m] below the floor, relative to the env origin
@@ -48,6 +62,11 @@ class FruitPool:
     self.ee_cfg = p["asset_cfg"]
     self.hit_radius: float = p.get("hit_radius", slicing.HIT_RADIUS)
     self.min_blade_speed: float = p.get("min_blade_speed", slicing.MIN_BLADE_SPEED)
+    # Multi-fruit: the gap between throws [s], before the per-env gap_scale.
+    self.spawn_interval_s: tuple[float, float] | None = (
+      tuple(p.get("spawn_interval_s", SPAWN_INTERVAL_S)) if p.get("multi_fruit", True) else None
+    )
+    self.step_dt = env.step_dt
     n, k, dev = env.num_envs, len(self.names), env.device
     # One row per trajectory type: (types, 6, 2) for x, y, z, vx, vy, vz by lo, hi.
     self.drop_bounds = torch.tensor(
@@ -87,6 +106,21 @@ class FruitPool:
     self.shaping_pos = torch.zeros(n, k, 3, device=dev)
     self.shaping_vel = torch.zeros(n, k, 3, device=dev)
 
+    # Steps until the next throw (multi-fruit, random mode).
+    self.steps_to_spawn = torch.zeros(n, dtype=torch.long, device=dev)
+    # Replay mode (set_schedule): per env, throw steps (n, S), start states
+    # (n, S, 6) and how many throws are valid (n,); ptr = next throw.
+    self.schedule: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    self.schedule_ptr = torch.zeros(n, dtype=torch.long, device=dev)
+
+    # What the fruit looked like over the last HISTORY observations (newest
+    # first), for the delayed observation; see observed_fruit().
+    self.hist_pos = torch.zeros(n, HISTORY, k, 3, device=dev)
+    self.hist_vel = torch.zeros(n, HISTORY, k, 3, device=dev)
+    self.hist_candidate = torch.zeros(n, HISTORY, k, dtype=torch.bool, device=dev)
+    self.hist_len = torch.zeros(n, dtype=torch.long, device=dev)
+    self._observed_at = -1
+
     self._updated_at = -1
 
   # Reset event: wipe this env's fruit and drop the first one.
@@ -99,9 +133,79 @@ class FruitPool:
     self.missed_count[env_ids] = 0
     self.intercept_time_sum[env_ids] = 0.0
     self.has_prev[env_ids] = False
+    self.hist_len[env_ids] = 0
     for k in range(len(self.names)):
       self._park(env, k, env_ids)
-    self.spawn(env, env_ids)
+    if self.schedule is not None:
+      self.schedule_ptr[env_ids] = 0
+      self._replay(env, env_ids, step=0)
+    else:
+      self.spawn(env, env_ids)
+      if self.spawn_interval_s is not None:
+        self.steps_to_spawn[env_ids] = self._sample_gap_steps(env, env_ids)
+
+  # Per-env parameters (domain randomization), nominal without a domain_rand term.
+
+  def _param(self, env: ManagerBasedRlEnv, name: str, default: float) -> torch.Tensor:
+    from .domain_rand import find_domain_rand
+
+    dr = find_domain_rand(env)
+    if dr is not None:
+      return dr.values[name]
+    return torch.full((env.num_envs,), default, device=env.device)
+
+  def fruit_radius(self, env: ManagerBasedRlEnv) -> torch.Tensor:
+    """(envs,) fruit radius [m], which is also the hit radius."""
+    return self._param(env, "fruit_radius", self.hit_radius)
+
+  # Throw timing.
+
+  def _sample_gap_steps(self, env: ManagerBasedRlEnv, env_ids: torch.Tensor) -> torch.Tensor:
+    lo, hi = self.spawn_interval_s
+    gap_s = (lo + (hi - lo) * torch.rand(len(env_ids), device=env.device)) * self._param(
+      env, "gap_scale", 1.0
+    )[env_ids]
+    return (gap_s / self.step_dt).round().long().clamp_min(1)
+
+  def tick(self, env: ManagerBasedRlEnv) -> None:
+    """Per-step event: throw the next fruit wherever it is due."""
+    if self.schedule is not None:
+      due = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
+      self._replay(env, due.nonzero().squeeze(-1), step=env.episode_length_buf)
+      return
+    if self.spawn_interval_s is None:
+      return
+    self.steps_to_spawn -= 1
+    due = (self.steps_to_spawn <= 0).nonzero().squeeze(-1)
+    if due.numel() > 0:
+      self.spawn(env, due)
+      self.steps_to_spawn[due] = self._sample_gap_steps(env, due)
+
+  def set_schedule(
+    self, steps: torch.Tensor, starts: torch.Tensor, counts: torch.Tensor
+  ) -> None:
+    """Switch to replay mode: env i throws ``starts[i, j]`` (x, y, z, vx, vy, vz in
+    the env frame) at episode step ``steps[i, j]``, for j < ``counts[i]``. Steps
+    must be increasing; a throw at step 0 happens at reset. Takes effect at the
+    next reset."""
+    dev = self.active.device
+    self.schedule = (steps.to(dev).long(), starts.to(dev).float(), counts.to(dev).long())
+
+  def _replay(self, env: ManagerBasedRlEnv, env_ids: torch.Tensor, step) -> None:
+    steps, starts, counts = self.schedule
+    # At most one throw per step and env (generated gaps are >= 1 step), but
+    # loop in case a schedule has two on the same step.
+    for _ in range(2):
+      ptr = self.schedule_ptr[env_ids]
+      has_next = ptr < counts[env_ids]
+      ptr_c = ptr.clamp(max=steps.shape[1] - 1)
+      now = step if isinstance(step, int) else step[env_ids]
+      due = has_next & (steps[env_ids, ptr_c] <= now)
+      if not due.any():
+        return
+      ids = env_ids[due]
+      self.spawn(env, ids, start=starts[ids, ptr_c[due]])
+      self.schedule_ptr[ids] += 1
 
   # State access.
 
@@ -120,9 +224,12 @@ class FruitPool:
 
   # Spawning.
 
-  def spawn(self, env: ManagerBasedRlEnv, env_ids: torch.Tensor) -> None:
+  def spawn(
+    self, env: ManagerBasedRlEnv, env_ids: torch.Tensor, start: torch.Tensor | None = None
+  ) -> None:
     """Drop one new fruit in each of ``env_ids``, using each env's first free slot.
-    Each fruit draws its own trajectory type, then a start state from that range.
+    Each fruit draws its own trajectory type, then a start state from that range,
+    unless ``start`` (len(env_ids), 6) gives the start states.
 
     Envs with every slot busy (already ``len(names)`` fruit in the air) skip
     this spawn, which caps the number of simultaneous fruit.
@@ -136,9 +243,12 @@ class FruitPool:
       return
     slot = free.to(torch.int8).argmax(1)  # first free slot
 
-    kind = torch.multinomial(self.drop_weights, n, replacement=True)
-    lo, hi = self.drop_bounds[kind].unbind(-1)  # (n, 6) each
-    start = lo + (hi - lo) * torch.rand_like(lo)
+    if start is None:
+      kind = torch.multinomial(self.drop_weights, n, replacement=True)
+      lo, hi = self.drop_bounds[kind].unbind(-1)  # (n, 6) each
+      start = lo + (hi - lo) * torch.rand_like(lo)
+    else:
+      start = start[has_free]
     pos = start[:, :3] + env.scene.env_origins[env_ids]
     state = torch.zeros(n, 13, device=env.device)
     state[:, 0:3] = pos
@@ -182,14 +292,15 @@ class FruitPool:
     self.shaping_vel = vel
 
     # Cuts, for all slots at once. Blade is (envs, 1, 3), fruit (envs, slots, 3).
+    radius = self.fruit_radius(env)[:, None]
     cut, _, speed = slicing.check_slice(
       self.prev_blade_pos[:, None],
       blade[:, None],
       self.prev_fruit_pos,
       pos,
       dt=env.step_dt,
-      hit_radius=self.hit_radius,
-      min_blade_speed=self.min_blade_speed,
+      hit_radius=radius,
+      min_blade_speed=self._param(env, "min_blade_speed", self.min_blade_speed)[:, None],
     )
     self.blade_speed = torch.where(self.has_prev, speed[:, 0], torch.zeros_like(speed[:, 0]))
     hit = cut & candidate & self.has_prev[:, None]
@@ -205,7 +316,7 @@ class FruitPool:
 
     # Fruit that reached the floor (sliced or not) free their slot.
     floor = env.scene.env_origins[:, 2:3]
-    landed = self.active & (pos[..., 2] - floor <= FRUIT_RADIUS)
+    landed = self.active & (pos[..., 2] - floor <= radius)
     missed = landed & ~self.sliced & ~hit
     self.new_misses = missed.sum(1).float()
     self.missed_count += missed.sum(1)
@@ -228,6 +339,37 @@ class FruitPool:
         ids = landed[:, k].nonzero().squeeze(-1)
         if ids.numel() > 0:
           self._park(env, k, ids)
+
+  # Delayed view of the fruit, for the observation.
+
+  def observed_fruit(
+    self, env: ManagerBasedRlEnv, lag: torch.Tensor | None
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """World positions (envs, slots, 3), velocities and "unsliced in the air" flags
+    (envs, slots) of the fruit as they were ``lag`` (envs,) policy steps ago.
+
+    With no lag, or lag 0, this is the current state. Right after a reset, when
+    there is less history than the lag, the oldest available frame is used.
+    """
+    pos = self.positions(env)
+    vel = self.velocities(env)
+    cand = self.active & ~self.sliced
+    if lag is None:
+      return pos, vel, cand
+    # One new frame per policy step; a second call within a step refreshes it.
+    if self._observed_at != env.common_step_counter:
+      self._observed_at = env.common_step_counter
+      self.hist_pos = self.hist_pos.roll(1, dims=1)
+      self.hist_vel = self.hist_vel.roll(1, dims=1)
+      self.hist_candidate = self.hist_candidate.roll(1, dims=1)
+      self.hist_len = (self.hist_len + 1).clamp(max=HISTORY)
+    self.hist_pos[:, 0] = pos
+    self.hist_vel[:, 0] = vel
+    self.hist_candidate[:, 0] = cand
+    self.hist_len.clamp_(min=1)
+    i = torch.minimum(lag.clamp(0, HISTORY - 1), self.hist_len - 1)
+    e = torch.arange(env.num_envs, device=env.device)
+    return self.hist_pos[e, i], self.hist_vel[e, i], self.hist_candidate[e, i]
 
   # Internals.
 
@@ -265,7 +407,6 @@ def get_fruit_pool(env: ManagerBasedRlEnv, update: bool = False) -> FruitPool:
 
 
 def spawn_fruit(env: ManagerBasedRlEnv, env_ids: torch.Tensor | None) -> None:
-  """Interval event: drop the next fruit in each env whose timer ran out."""
-  if env_ids is None:
-    env_ids = torch.arange(env.num_envs, device=env.device)
-  get_fruit_pool(env).spawn(env, env_ids)
+  """Per-step event: drop the next fruit in each env whose gap ran out (or whose
+  next scheduled throw is due, in replay mode)."""
+  get_fruit_pool(env).tick(env)

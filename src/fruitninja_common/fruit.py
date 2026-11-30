@@ -23,7 +23,7 @@ SLICED_COLOR = (0.2, 0.85, 0.2, 1.0)  # after the blade has cut it
 NUM_FRUIT_SLOTS = 4
 # Gap between consecutive drops, uniform. Mean 0.375 s with a ~0.6 s fall is
 # about 1.6 fruit in the air on average, and 3-4 in bursts. Shorten it for a
-# harder game (e.g. --env.events.spawn-fruit.interval-range-s 0.1 0.4).
+# harder game (e.g. --env.events.fruit-pool.params.spawn-interval-s 0.1 0.4).
 SPAWN_INTERVAL_S = (0.15, 0.6)  # [s]
 
 
