@@ -95,7 +95,8 @@ def run(args, planner_type=InterceptPlanner):
   idle_reposition = getattr(args, "idle_reposition", False)
   before = arm.data.site_xpos[arm.blade].copy()
   with gui as publish, ThreadPoolExecutor(max_workers=1) as worker:
-    policy = InterceptPolicy(planner, validation, worker, args.lead_steps, args.depth, reference)
+    policy = InterceptPolicy(planner, validation, worker, args.lead_steps, args.depth, reference,
+                             first_feasible=getattr(args, "first_feasible", False))
     if publish is not None:
       publish(arm.data)
     epoch = time.perf_counter()
@@ -166,6 +167,8 @@ def main(planner_type=InterceptPlanner, description=__doc__):
   parser.add_argument("--generated-arm", action="store_true",
                       help="use experimental generated C routines and prepared MPC validation")
   parser.add_argument("--depth", type=int, choices=(1, 2), default=2)
+  parser.add_argument("--first-feasible", action="store_true",
+                      help="take the first verified two-cut sequence, or the first verified single cut")
   parser.add_argument("--no-planning", action="store_true", help="measure the idle simulation")
   parser.add_argument("--reference", action="store_true", help="run a wider, offline reference search")
   parser.add_argument("--out", type=Path)

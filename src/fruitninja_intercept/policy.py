@@ -16,10 +16,12 @@ class SearchResult:
 
 
 class InterceptPolicy:
-  def __init__(self, planner, validator, worker: ThreadPoolExecutor, lead=2, depth=2, reference=False):
+  def __init__(self, planner, validator, worker: ThreadPoolExecutor, lead=2, depth=2,
+               reference=False, *, first_feasible=False):
     self.planner, self.validator, self.worker = planner, validator, worker
     self.dt, self.lead, self.depth = planner.cfg.dt, lead, depth
     self.reference = reference
+    self.first_feasible = first_feasible
     self.active = None
     self.tail = []
     self.pending = None
@@ -68,7 +70,7 @@ class InterceptPolicy:
         continue
       candidate = [first]
       rank = (1, -first.margin, -first.segment.t1)
-      if rank > score:
+      if not best or (not self.first_feasible and rank > score):
         best, score = candidate, rank
       if not fallback.done():
         now = time.perf_counter()
@@ -82,6 +84,11 @@ class InterceptPolicy:
         if second is None:
           continue
         candidate = [first, second]
+        if self.first_feasible:
+          finished = time.perf_counter()
+          if finished <= deadline:
+            return SearchResult(candidate, finished - started, finished, None)
+          break
         rank = (2, -max(first.margin, second.margin), -second.segment.t1)
         if rank > score:
           best, score = candidate, rank
