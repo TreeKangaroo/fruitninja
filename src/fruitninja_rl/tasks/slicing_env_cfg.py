@@ -17,6 +17,7 @@ Every field here can be overridden from the CLI, e.g.
 
 from fruitninja_common.fruit import (
   NUM_FRUIT_SLOTS,
+  OBS_FRUITS,
   SLICED_COLOR,
   SPAWN_INTERVAL_S,
   TRAJECTORIES,
@@ -41,8 +42,6 @@ from mjlab.viewer import ViewerConfig
 
 EPISODE_LENGTH_S = 10.0  # multi-fruit
 SINGLE_FRUIT_EPISODE_LENGTH_S = 2.0  # safety net: a fruit lands in ~0.6 s
-FRUIT_NAMES = tuple(fruit_name(i) for i in range(NUM_FRUIT_SLOTS))
-SLICED_FRUIT_NAMES = tuple(sliced_fruit_name(i) for i in range(NUM_FRUIT_SLOTS))
 
 
 def _ee() -> SceneEntityCfg:
@@ -53,13 +52,22 @@ def _ee() -> SceneEntityCfg:
 def make_slicing_env_cfg(
   spawn_interval_s: tuple[float, float] = SPAWN_INTERVAL_S,
   multi_fruit: bool = True,
+  num_fruit_slots: int = NUM_FRUIT_SLOTS,
 ) -> ManagerBasedRlEnvCfg:
+  # num_fruit_slots = fruit bodies per env = the cap on fruit in the air at once.
+  # The policy only ever observes the OBS_FRUITS lowest of them, so a bigger pool
+  # (e.g. for the rate sweep in scripts/eval_test_set.py) keeps the observation
+  # size, and trained checkpoints still load.
+  if num_fruit_slots < OBS_FRUITS:
+    raise ValueError(f"num_fruit_slots ({num_fruit_slots}) must be >= OBS_FRUITS ({OBS_FRUITS})")
+  fruit_names = tuple(fruit_name(i) for i in range(num_fruit_slots))
+  sliced_fruit_names = tuple(sliced_fruit_name(i) for i in range(num_fruit_slots))
   scene = SceneCfg(
     terrain=TerrainEntityCfg(terrain_type="plane"),
     entities={
       "robot": get_iiwa_robot_cfg(),
-      **{name: get_fruit_cfg() for name in FRUIT_NAMES},
-      **{name: get_fruit_cfg(SLICED_COLOR) for name in SLICED_FRUIT_NAMES},
+      **{name: get_fruit_cfg() for name in fruit_names},
+      **{name: get_fruit_cfg(SLICED_COLOR) for name in sliced_fruit_names},
     },
     num_envs=1,
     env_spacing=2.0,
@@ -86,8 +94,9 @@ def make_slicing_env_cfg(
     )
   }
 
-  # Privileged state: the policy sees the exact position and velocity of every
-  # unsliced fruit in the air, lowest first (see mdp.upcoming_fruit).
+  # Privileged state: the policy sees the exact position and velocity of the
+  # OBS_FRUITS lowest unsliced fruit in the air, lowest first (see
+  # mdp.upcoming_fruit). With the default pool that is every fruit in the air.
   policy_terms = {
     "joint_pos": ObservationTermCfg(func=mdp.joint_pos_rel),
     "joint_vel": ObservationTermCfg(func=mdp.joint_vel_rel),
@@ -96,7 +105,7 @@ def make_slicing_env_cfg(
     "ee_lin_vel": ObservationTermCfg(func=mdp.ee_lin_vel, params={"asset_cfg": _ee()}),
     "upcoming_fruit": ObservationTermCfg(
       func=mdp.upcoming_fruit,
-      params={"asset_cfg": _ee(), "num_fruits": NUM_FRUIT_SLOTS},
+      params={"asset_cfg": _ee(), "num_fruits": OBS_FRUITS},
     ),
     "last_action": ObservationTermCfg(func=mdp.last_action),
   }
@@ -128,8 +137,8 @@ def make_slicing_env_cfg(
       func=mdp.FruitPool,
       mode="reset",
       params={
-        "fruit_names": FRUIT_NAMES,
-        "sliced_fruit_names": SLICED_FRUIT_NAMES,
+        "fruit_names": fruit_names,
+        "sliced_fruit_names": sliced_fruit_names,
         "trajectories": dict(TRAJECTORIES),
         "asset_cfg": _ee(),
       },

@@ -21,6 +21,12 @@ SLICED_COLOR = (0.2, 0.85, 0.2, 1.0)  # after the blade has cut it
 # and the pool size is the cap on fruit in the air at once: a spawn is skipped
 # while every slot is busy.
 NUM_FRUIT_SLOTS = 4
+# How many fruit the policy observes (the lowest unsliced ones). Fixed by the
+# observation size of trained checkpoints, so it stays 4 even when an eval env
+# uses a bigger pool (make_slicing_env_cfg(num_fruit_slots=...)).
+OBS_FRUITS = 4
+# Longest time a fruit can be in the air (a tossed-up zvel fruit, ~0.73 s).
+MAX_AIR_TIME_S = 0.75
 # Gap between consecutive drops, uniform. Mean 0.375 s with a ~0.6 s fall is
 # about 1.6 fruit in the air on average, and 3-4 in bursts. Shorten it for a
 # harder game (e.g. --env.events.spawn-fruit.interval-range-s 0.1 0.4).
