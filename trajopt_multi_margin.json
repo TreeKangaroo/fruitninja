@@ -1,0 +1,28 @@
+{
+  "summary": {
+    "num_episodes": 1,
+    "ready_pose": "current",
+    "fruits_spawned": 30,
+    "fruits_sliced": 24,
+    "fruits_missed": 4,
+    "mean_episode_slice_rate": 0.8571428656578064,
+    "mean_episode_plan_time_s": 540.2888590159855,
+    "mean_fruits_in_air": 1.634,
+    "mean_overlap_fraction": 0.568
+  },
+  "episodes": [
+    {
+      "fruits_spawned": 30,
+      "fruits_sliced": 24,
+      "fruits_missed": 4,
+      "slice_rate": 0.8571428656578064,
+      "plan_time_s": 540.2888590159855,
+      "planning_attempts": 38,
+      "plans_found": 24,
+      "mean_fruits_in_air": 1.634,
+      "overlap_fraction": 0.568,
+      "peak_fruits_in_air": 3,
+      "peak_blade_speed_m_s": 1.602416753768921
+    }
+  ]
+}

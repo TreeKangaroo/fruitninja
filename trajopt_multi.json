@@ -1,0 +1,22 @@
+{
+  "summary": {
+    "num_episodes": 1,
+    "ready_pose": "current",
+    "fruits_spawned": 28,
+    "fruits_sliced": 4,
+    "fruits_missed": 23,
+    "mean_episode_slice_rate": 0.14814814925193787,
+    "mean_episode_plan_time_s": 373.8381255590939
+  },
+  "episodes": [
+    {
+      "fruits_spawned": 28,
+      "fruits_sliced": 4,
+      "fruits_missed": 23,
+      "slice_rate": 0.14814814925193787,
+      "plan_time_s": 373.8381255590939,
+      "planning_attempts": 64,
+      "plans_found": 20
+    }
+  ]
+}
