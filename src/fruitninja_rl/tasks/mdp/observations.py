@@ -46,19 +46,32 @@ def ee_lin_vel(env: ManagerBasedRlEnv, asset_cfg: SceneEntityCfg) -> torch.Tenso
 
 
 def upcoming_fruit(
-  env: ManagerBasedRlEnv, asset_cfg: SceneEntityCfg, num_fruits: int = 4
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg,
+  num_fruits: int = 4,
+  delayed: bool = False,
 ) -> torch.Tensor:
   """The ``num_fruits`` lowest unsliced fruit in the air, lowest (most urgent) first.
   Use ``num_fruits`` = the pool size to see all of them.
 
   Per fruit: vector from the end effector (3), velocity (3), valid flag (1).
   Missing fruit (fewer than ``num_fruits`` in the air) are all zeros with
-  flag 0. Shape (B, 7 * num_fruits).
+  flag 0. Shape (B, 7 * num_fruits). (The domain-randomization branch has 11
+  numbers per fruit; this branch keeps 7 so its checkpoints still load.)
+
+  ``delayed=True`` shows the fruit as they were ``obs_lag`` policy steps ago
+  (domain_rand), measured from where the end effector is *now*: a stale
+  sensor, not a stale arm. Used for the actor; the critic gets the truth.
+  With obs_lag 0 (the default) it is identical to the undelayed observation.
   """
   pool = get_fruit_pool(env)
-  pos = pool.positions(env)
-  vel = pool.velocities(env)
-  candidate = pool.active & ~pool.sliced
+  lag = None
+  if delayed:
+    from .domain_rand import find_domain_rand
+
+    dr = find_domain_rand(env)
+    lag = dr.values["obs_lag"] if dr is not None else None
+  pos, vel, candidate = pool.observed_fruit(env, lag)
   order = torch.where(candidate, pos[..., 2], torch.inf).argsort(1)[:, :num_fruits]
   valid = candidate.gather(1, order).float().unsqueeze(-1)  # (B, M, 1)
   idx = order.unsqueeze(-1).expand(-1, -1, 3)
