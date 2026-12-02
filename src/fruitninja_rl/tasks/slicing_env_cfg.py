@@ -28,7 +28,6 @@ from fruitninja_common.fruit import (
 from fruitninja_common.robot import EE_SITE_NAME, VELOCITY_LIMITS, get_iiwa_robot_cfg
 from fruitninja_rl.tasks import mdp
 from mjlab.envs import ManagerBasedRlEnvCfg
-from mjlab.envs.mdp.actions import DifferentialIKActionCfg
 from mjlab.managers.event_manager import EventTermCfg
 from mjlab.managers.metrics_manager import MetricsTermCfg
 from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
@@ -78,7 +77,8 @@ def make_slicing_env_cfg(
   # physics substep. Actions are clipped to [-1, 1] by the runner, so the
   # largest commanded step is 5 cm / 0.1 rad per 20 ms policy step.
   actions = {
-    "ee_pose": DifferentialIKActionCfg(
+    # The IK action plus per-env command delay and jitter (domain_rand latency).
+    "ee_pose": mdp.DelayedDifferentialIKActionCfg(
       entity_name="robot",
       actuator_names=(".*",),
       frame_type="site",
@@ -109,13 +109,32 @@ def make_slicing_env_cfg(
     ),
     "last_action": ObservationTermCfg(func=mdp.last_action),
   }
+  # The actor sees the fruit through the domain-randomized observation delay
+  # (obs_lag, 0 unless the latency group is on or a test suite sets it); the
+  # critic sees the current state. Same layout and order as policy_terms.
+  actor_terms = {
+    **policy_terms,
+    "upcoming_fruit": ObservationTermCfg(
+      func=mdp.upcoming_fruit,
+      params={"asset_cfg": _ee(), "num_fruits": OBS_FRUITS, "delayed": True},
+    ),
+  }
   observations = {
     # No observation noise yet; add `noise=` to terms to study robustness.
-    "actor": ObservationGroupCfg(policy_terms, enable_corruption=False),
+    "actor": ObservationGroupCfg(actor_terms, enable_corruption=False),
     "critic": ObservationGroupCfg({**policy_terms}, enable_corruption=False),
   }
 
   events = {
+    # Per-env randomized parameters (mdp/domain_rand.py). Must come before
+    # fruit_pool, which reads them at reset. Every group is off (nominal) unless
+    # switched on, e.g. --env.events.domain-rand.params.latency True; the
+    # held-out test set (scripts/eval_test_set.py) pins them per setting.
+    "domain_rand": EventTermCfg(
+      func=mdp.DomainRand,
+      mode="reset",
+      params={**{g: False for g in mdp.GROUPS}, "asset_cfg": SceneEntityCfg("robot")},
+    ),
     # Places each env's (fixed-base) robot at its env origin.
     "reset_robot_base": EventTermCfg(
       func=mdp.reset_root_state_uniform,
@@ -141,14 +160,16 @@ def make_slicing_env_cfg(
         "sliced_fruit_names": sliced_fruit_names,
         "trajectories": dict(TRAJECTORIES),
         "asset_cfg": _ee(),
+        "multi_fruit": multi_fruit,
+        "spawn_interval_s": spawn_interval_s,
       },
     ),
   }
   if multi_fruit:
-    # ...then the next one after a random gap from the previous drop.
-    events["spawn_fruit"] = EventTermCfg(
-      func=mdp.spawn_fruit, mode="interval", interval_range_s=spawn_interval_s
-    )
+    # ...then the next one after a random gap from the previous drop
+    # (spawn_interval_s, times the domain-randomized gap_scale). The pool counts
+    # the gap itself, so the test set can replay fixed throw lists instead.
+    events["spawn_fruit"] = EventTermCfg(func=mdp.spawn_fruit, mode="step")
 
   # Multi-fruit: slicing does not end the episode, only the clock does.
   terminations = {

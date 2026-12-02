@@ -112,6 +112,29 @@ uv run python -m fruitninja_rl.scripts.play --viewer viser \
 tensorboard --logdir logs/rsl_rl   # or set logger="wandb" in rl_cfg.py
 ```
 
+## Held-out test set
+
+`eval/test_set_v1.json` is the same fixed test set as on the domain-randomization
+branch (200 settings, seed 0), so scores from both branches are comparable. It
+was ported here so that policies trained on this branch, whose observation has 7
+numbers per fruit instead of 11, can be scored on it. Do not regenerate it.
+
+```bash
+# Score a checkpoint on every suite (deterministic policy, reproducible)
+uv run python -m fruitninja_rl.scripts.eval_test_set \
+    --checkpoint-file logs/rsl_rl/iiwa_slice/<run>/model_<N>.pt \
+    --output logs/eval/<run>.json
+# Only the unrandomized task; --limit 16 for a quick check
+uv run python -m fruitninja_rl.scripts.eval_test_set \
+    --checkpoint-file logs/rsl_rl/iiwa_slice/<run>/model_<N>.pt --suites nominal
+```
+
+Suites: `nominal`, `full`, `only_<group>`, `obs_lag_{1,2,4}`, `act_lag_{1,2,4}`
+(see the docstring of `scripts/eval_test_set.py`). Domain randomization itself
+(`mdp/domain_rand.py`) is ported too and is off by default, so training here is
+unchanged unless a group is switched on, e.g.
+`--env.events.domain-rand.params.latency True`.
+
 ## The blade
 
 `fruitninja_common/blade.py` adds a rigid (jointless) body `blade` to `link7`:

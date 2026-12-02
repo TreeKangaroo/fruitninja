@@ -7,6 +7,8 @@ everything.
 
 from mjlab.envs.mdp import *  # noqa: F403
 
+from .actions import *  # noqa: F403
+from .domain_rand import *  # noqa: F403
 from .fruit_pool import *  # noqa: F403
 from .metrics import *  # noqa: F403
 from .observations import *  # noqa: F403
