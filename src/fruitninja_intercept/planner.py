@@ -35,10 +35,11 @@ class Kin:
   def __init__(self, model: IiwaModel, act: ActuatorModel, fns: dict | None = None):
     self.model, self.act = model, act
     if fns is None:
-      self.ee, self.jac, self.id = model.ee_pos_num, model.ee_jacobian_num, model.inverse_dynamics
-      self.id_samples = lambda q, v, a: np.stack([
-        self.id(x, y, z) for x, y, z in zip(q, v, a, strict=True)
-      ])
+      # self.ee, self.jac, self.id = model.ee_pos_num, model.ee_jacobian_num, model.inverse_dynamics
+      # self.id_samples = lambda q, v, a: np.stack([
+      #   self.id(x, y, z) for x, y, z in zip(q, v, a, strict=True)
+      # ])
+      raise ValueError("Kin requires CasADi functions for speed; use fns dict")
     else:
       ee, jac, idf = fns["ee_pos"], fns["ee_jacobian"], fns["inverse_dynamics"]
       self.ee = lambda q: np.asarray(ee(q)).ravel()
@@ -46,6 +47,13 @@ class Kin:
       self.id = lambda q, v, a: np.asarray(idf(q, v, a)).ravel()
       mapped = idf.map(5)
       self.id_samples = lambda q, v, a: np.asarray(mapped(q.T, v.T, a.T)).T
+      self.pose_jac = lambda q: (self.ee(q), self.jac(q))
+
+  def use_generated(self, functions):
+    self.pose_jac = functions["blade_pose_jac"]
+    self.id = functions["arm_torque"]
+    batch = functions["arm_torque_batch"]
+    self.id_samples = lambda q, v, a: batch(q.T, v.T, a.T).T
 
 
 @dataclass
@@ -132,10 +140,9 @@ class Segment:
 @dataclass(frozen=True)
 class Leg:
   segment: Segment
-  target: object  # fruit identity, or None for a "go home" leg
+  target: object  # fruit identity when supplied by the task planner
   margin: float
   terminal: tuple[np.ndarray, np.ndarray] | None = None
-  recovery: Leg | None = None
 
   @property
   def goal_state(self):
@@ -158,13 +165,16 @@ class InterceptPlanner:
   def ik(self, target, q_init, q_ref, iters=14, lam=0.02, null_gain=0.35):
     kin, act = self.kin, self.act
     W2 = self.W**2
+    damping = lam**2 * np.eye(3)
+    identity = np.eye(NJ)
     q = np.clip(q_init, act.q_lo, act.q_hi)
     for _ in range(iters):
-      e = target - kin.ee(q)
-      J = kin.jac(q)
-      A = (J * W2) @ J.T + lam**2 * np.eye(3)
-      Jp = np.linalg.solve(A, J * W2).T
-      dq = Jp @ e + (np.eye(NJ) - Jp @ J) @ (null_gain * (q_ref - q))
+      position, J = kin.pose_jac(q)
+      e = target - position
+      weighted = J * W2
+      A = weighted @ J.T + damping
+      Jp = np.linalg.solve(A, weighted).T
+      dq = Jp @ e + (identity - Jp @ J) @ (null_gain * (q_ref - q))
       big = np.max(np.abs(dq)) / 0.25
       if big > 1.0:
         dq = dq / big
@@ -257,24 +267,21 @@ class InterceptPlanner:
         break
     return best
 
-  def recover(self, q0, v0, t0, validate, deadline=float('inf')) -> Leg | None:
-    """Find a validated return to the ready pose or a local braking leg."""
-    if self.home is None:
-      return None
-    q0, v0 = np.asarray(q0, float), np.asarray(v0, float)
-    for steps in range(round(0.12 / self.cfg.dt), round(1.0 / self.cfg.dt), 2):
-      T = steps * self.cfg.dt
-      if time.perf_counter() >= deadline:
+  def plan_reposition(self, q, v, t, stop_tick, validate, deadline):
+    """Find a verified move from the idle state to the nominal ready pose."""
+    dt = self.cfg.dt
+    available = stop_tick - round(t / dt)
+    for duration in (0.24, 0.36, 0.50, 0.66):
+      steps = round(duration / dt)
+      if steps > available or time.perf_counter() >= deadline:
         break
-      stop = np.clip(q0 + 0.5 * T * v0, self.act.q_lo, self.act.q_hi)
-      for goal in (self.home, stop):
-        seg = Segment(t0, T, q0, v0, goal, np.zeros(NJ))
-        margin = self.margin(seg)
-        if margin <= 1.0:
-          leg = Leg(seg, None, margin)
-          terminal = validate(leg, None, deadline)
-          if terminal is not None:
-            return replace(leg, terminal=terminal)
+      seg = Segment(t, steps * dt, q, v, self.home, np.zeros_like(v))
+      margin = self.margin(seg)
+      if margin <= 1:
+        leg = Leg(seg, None, margin)
+        terminal = validate(leg, None, deadline)
+        if terminal is not None:
+          return replace(leg, terminal=terminal)
     return None
 
   # ---- targets ----------------------------------------------------------------------

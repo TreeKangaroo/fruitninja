@@ -27,6 +27,7 @@ class FruitStream:
     self.live = {}
     self.spawned = self.sliced = self.missed = 0
     self.peak_live = 0
+    self.miss_streak = self.max_miss_streak = 0
     self.next_drop = 0.0
 
   def spawn(self, t):
@@ -55,6 +56,8 @@ class FruitStream:
       if hit or landed:
         self.sliced += int(hit)
         self.missed += int(landed and not hit)
+        self.miss_streak = 0 if hit else self.miss_streak + 1
+        self.max_miss_streak = max(self.max_miss_streak, self.miss_streak)
         del self.live[key]
 
   def display(self, data, t):
@@ -69,9 +72,15 @@ def run(args, planner_type=InterceptPlanner):
   model = IiwaModel.from_mjcf()
   home = default_joint_pos()
   act = ActuatorModel.from_robot(model)
-  planner = planner_type(model, act, cfg, model.casadi_functions(), home)
+  fns = model.casadi_functions()
+  planner = planner_type(model, act, cfg, fns, home)
+  generated = getattr(args, "generated_arm", False)
+  if generated:
+    from fruitninja_intercept.compiled import compile_arm_functions
+
+    planner.kin.use_generated(compile_arm_functions(fns))
   arm = NativeArm(cfg.dt, cfg.physics_dt, fruit_slots=NUM_FRUIT_SLOTS)
-  validation = NativeArm(cfg.dt, cfg.physics_dt)
+  validation = NativeArm(cfg.dt, cfg.physics_dt, fast_validation=generated)
   arm.reset(home, np.zeros_like(home))
   stream = FruitStream(args.seed, cfg.physics_dt, args.single)
   ticks = round(args.seconds / cfg.dt)
@@ -82,6 +91,8 @@ def run(args, planner_type=InterceptPlanner):
     gui = browser_view(arm.model, args.port)
   durations, control, physics = [], [], []
   overruns = 0
+  idle_ticks = max_idle_ticks = 0
+  idle_reposition = getattr(args, "idle_reposition", False)
   before = arm.data.site_xpos[arm.blade].copy()
   with gui as publish, ThreadPoolExecutor(max_workers=1) as worker:
     policy = InterceptPolicy(planner, validation, worker, args.lead_steps, args.depth, reference)
@@ -96,7 +107,10 @@ def run(args, planner_type=InterceptPlanner):
       t = tick * cfg.dt
       stream.spawn(t)
       command = (planner.hold(arm.data.qpos) if getattr(args, "no_planning", False) else
-                 policy(tick, arm.data.qpos, arm.data.qvel, stream.live, ticks, release))
+                 policy(tick, arm.data.qpos, arm.data.qvel, stream.live, ticks, release,
+                        stream.miss_streak if idle_reposition else 0))
+      idle_ticks = idle_ticks + 1 if stream.live and policy.active is None else 0
+      max_idle_ticks = max(max_idle_ticks, idle_ticks)
       control.append(time.perf_counter() - started)
       if reference and policy.pending is not None:
         policy.pending[-1].result()
@@ -121,6 +135,9 @@ def run(args, planner_type=InterceptPlanner):
   result = {
     "spawned": stream.spawned, "sliced": stream.sliced, "missed": stream.missed,
     "peak_in_flight": stream.peak_live,
+    "longest_miss_streak": stream.max_miss_streak,
+    "longest_idle_with_fruit_s": max_idle_ticks * cfg.dt,
+    "repositions_started": policy.repositions_started,
     "slice_rate": stream.sliced / max(1, stream.sliced + stream.missed),
     "sim_s": len(durations) * cfg.dt, "wall_s": wall, "tick_overruns": overruns,
     "tick_compute_ms_p95": float(np.percentile(durations, 95) * 1000) if durations else None,
@@ -144,6 +161,10 @@ def main(planner_type=InterceptPlanner, description=__doc__):
   parser.add_argument("--seconds", type=float, default=10)
   parser.add_argument("--seed", type=int, default=0)
   parser.add_argument("--lead-steps", type=int, default=2)
+  parser.add_argument("--idle-reposition", action="store_true",
+                      help="try a verified move toward ready after three consecutive misses")
+  parser.add_argument("--generated-arm", action="store_true",
+                      help="use experimental generated C routines and prepared MPC validation")
   parser.add_argument("--depth", type=int, choices=(1, 2), default=2)
   parser.add_argument("--no-planning", action="store_true", help="measure the idle simulation")
   parser.add_argument("--reference", action="store_true", help="run a wider, offline reference search")

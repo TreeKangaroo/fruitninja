@@ -11,8 +11,9 @@ from fruitninja_intercept.model import GRAVITY
 
 
 class NativeArm:
-  def __init__(self, dt=0.02, physics_dt=0.005, fruit_slots=0):
+  def __init__(self, dt=0.02, physics_dt=0.005, fruit_slots=0, fast_validation=False):
     self.dt = dt
+    self.fast_validation = fast_validation
     self.substeps = round(dt / physics_dt)
     if self.substeps < 1 or not np.isclose(self.substeps * physics_dt, dt):
       raise ValueError("Control period must be a multiple of the physics timestep")
@@ -52,6 +53,8 @@ class NativeArm:
 
   def validate(self, planner, leg, fruit, deadline):
     """Roll out the same feedback and zero-order hold used at runtime."""
+    if self.fast_validation and hasattr(planner, "rollout_commands"):
+      return self._validate_prepared(planner, leg, fruit, deadline)
     seg = leg.segment
     model, data = self.model, self.data
     h = model.opt.timestep
@@ -89,3 +92,46 @@ class NativeArm:
     if fruit is None and np.max(np.abs(data.qvel)) > 0.15:
       return None
     return data.qpos.copy(), data.qvel.copy()
+
+  def _validate_prepared(self, planner, leg, fruit, deadline):
+    seg = leg.segment
+    model, data = self.model, self.data
+    act, dt = planner.act, self.dt
+    steps = round(seg.T / dt)
+    if steps < 1 or time.perf_counter() >= deadline:
+      return None
+    command = planner.rollout_commands(seg, steps)
+    q_min, q_max = act.q_lo - 1e-3, act.q_hi + 1e-3
+    velocity_limit, effort_limit = act.vel_limit + 1e-3, act.effort + 1e-3
+    if fruit is not None:
+      last = seg.t0 + (steps - 1) * dt
+      h = model.opt.timestep
+      fruit_before, fruit_after = fruit.pos(last - h), fruit.pos(last + dt - h)
+    self.reset(seg.q0, seg.v0)
+    q, v = data.qpos, data.qvel
+    for index in range(steps):
+      if time.perf_counter() >= deadline:
+        return None
+      if fruit is not None and index == steps - 1:
+        blade_before = data.site_xpos[self.blade].copy()
+      u = command(index, q, v)
+      data.ctrl[:] = u
+      for _ in range(self.substeps):
+        if np.any(np.abs(act.pd_torque(q, v, u)) > effort_limit):
+          return None
+        mujoco.mj_step(model, data)
+        if (data.ncon or not np.all(np.isfinite(q))
+            or np.any(q < q_min) or np.any(q > q_max)
+            or not np.all(np.abs(v) <= velocity_limit)):
+          return None
+    if fruit is not None:
+      hit, _, _ = slicing.check_slice(
+        blade_before, data.site_xpos[self.blade], fruit_before, fruit_after, dt,
+        planner.cfg.hit_radius, planner.cfg.min_speed,
+      )
+      if not hit:
+        return None
+    mujoco.mj_forward(model, data)
+    if data.ncon or (fruit is None and np.max(np.abs(v)) > 0.15):
+      return None
+    return q.copy(), v.copy()
