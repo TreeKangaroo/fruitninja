@@ -4,7 +4,7 @@ For a fruit with known state (p0, v0) and the arm at (q0, qd0):
 
   1. candidate arrival times T = n * dt, n = n_min..n_max; the fruit must still
      be above ``z_floor`` at T;
-  2. for each, IK for "blade point at the fruit position at T, blade up" gives a
+  2. for each, IK for the blade center at the fruit position at T gives a
      reachability filter and the seed for the collocation;
   3. a cheap velocity-limit prefilter drops arrival times that would need a
      joint to move faster than its limit on average (heuristic: uses the IK
@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from fruitninja_common.fruit import MISS_HEIGHT
 from fruitninja_trajopt.collocation import (
   Solution,
   TrajOptConfig,
@@ -38,14 +39,14 @@ from fruitninja_trajopt.model import GRAVITY, ActuatorModel, IiwaModel
 class PlannerConfig:
   traj: TrajOptConfig = field(default_factory=TrajOptConfig)
   min_steps: int = 8  # earliest arrival: 8 * 20 ms
-  z_floor: float = 0.15 + 0.03  # fruit must be above this at T (MISS_HEIGHT + margin)
+  z_floor: float = MISS_HEIGHT + 0.03  # conservative intercept floor
   stride: int = 1  # consider every ``stride``-th arrival step
   max_solves: int = 6  # cap on NLP solves per plan
   prune_by_velocity: bool = True
-  # Blade points farther than this from the shoulder are skipped without IK.
-  # (iiwa14 reach is 0.82 m to the flange; the blade-up pose reaches a bit less.)
-  max_reach: float = 0.9
+  # Optional distance cap from the shoulder. The default uses the chain length.
+  max_reach: float | None = None
   select: str = "min_cost"  # "min_cost" or "earliest"
+  max_steps: int | None = None  # optional horizon, e.g. remaining episode steps
 
 
 @dataclass
@@ -53,7 +54,7 @@ class PlanResult:
   best: Solution | None
   candidates: list[Solution]
   n_considered: int  # arrival times in the window
-  n_ik_ok: int  # ... that IK can reach with the blade up
+  n_ik_ok: int  # ... that IK can reach
   n_velocity_ok: int  # ... that also pass the velocity prefilter
   plan_time: float  # total wall-clock time [s]
   ik_time: float
@@ -74,7 +75,7 @@ def flight_time_to_height(p0, v0, z: float) -> float:
 @dataclass
 class Screening:
   steps: list[int]  # arrival steps in the window
-  ik_ok: list[tuple[int, np.ndarray]]  # reachable with the blade up: (step, q_goal)
+  ik_ok: list[tuple[int, np.ndarray]]  # reachable: (step, q_goal)
   vel_ok: list[tuple[int, np.ndarray]]  # ... and passing the velocity prefilter
   time: float
 
@@ -86,14 +87,21 @@ def screen_arrival_times(
   tc = cfg.traj
   t0 = time.perf_counter()
   n_max = int(flight_time_to_height(fruit_p0, fruit_v0, cfg.z_floor) / tc.dt)
-  steps = list(range(cfg.min_steps, n_max + 1, cfg.stride))
+  if cfg.max_steps is not None:
+    n_max = min(n_max, cfg.max_steps)
+  # The RL termination records its first blade/fruit sample on step one.
+  steps = list(range(max(2, cfg.min_steps), n_max + 1, cfg.stride))
+  reach = cfg.max_reach
+  if reach is None:
+    reach = sum(np.linalg.norm(link.pos) for link in model.links[2:])
+    reach += np.linalg.norm(model.ee_pos)
   ik_ok, vel_ok = [], []
   for n in steps:
     T = n * tc.dt
     p = fruit_position(fruit_p0, fruit_v0, T)
-    if np.linalg.norm(p - model.shoulder) > cfg.max_reach:
+    if np.linalg.norm(p - model.shoulder) > reach:
       continue
-    ik = solve_ik(model, act, p, q0, min_blade_up=tc.min_blade_up)
+    ik = solve_ik(model, act, p, q0)
     if not ik.success:
       continue
     ik_ok.append((n, ik.q))

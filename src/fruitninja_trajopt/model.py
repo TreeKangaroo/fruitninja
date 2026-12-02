@@ -4,7 +4,8 @@ Everything is derived from the same sources as the simulator, so the planner
 and the mjlab env agree:
 
 * kinematic tree + inertias: parsed from the Menagerie MJCF (``robot.IIWA_XML``),
-* PD gains, armature, effort/velocity limits, EE site: ``fruitninja_common.robot``,
+* blade payload and center site: the shared ``fruitninja_common.blade`` attachment,
+* PD gains, armature, effort/velocity limits: ``fruitninja_common.robot``,
 * joint limits: MJCF ranges times mjlab's ``soft_joint_pos_limit_factor``.
 
 The recursive Newton-Euler algorithm (``IiwaModel.rnea``) is written with plain
@@ -16,17 +17,17 @@ from __future__ import annotations
 
 import math
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+import mujoco
 import numpy as np
 
-from fruitninja_common import robot
+from fruitninja_common import blade, robot
 
 GRAVITY = 9.81  # [m/s^2]
 NJ = 7
-# Blade axis in the EE-site frame. Keep in sync with ``slice_object_reward``'s
-# ``blade_axis`` default in fruitninja_rl/tasks/mdp/rewards.py.
+# Longitudinal blade axis, used for diagnostics.
 BLADE_AXIS = (0.0, 0.0, 1.0)
 
 
@@ -166,18 +167,40 @@ def parse_mjcf_chain(path: Path = robot.IIWA_XML) -> list[Link]:
 
 
 # --- the model -------------------------------------------------------------------
+def _mount_blade(link: Link) -> tuple[Link, np.ndarray]:
+  """Fuse the rigid blade payload into the flange link's inertial properties."""
+  spec = mujoco.MjSpec()
+  blade.attach_blade(spec.worldbody, pos=robot.FLANGE_POS)
+  mounted = spec.compile()
+  body = mounted.body(blade.BLADE_BODY_NAME)
+  center = body.pos + mounted.site(robot.EE_SITE_NAME).pos
+  blade_com = body.pos + body.ipos
+  blade_rot = np.asarray(_quat_to_rot(body.iquat))
+  blade_inertia = blade_rot @ np.diag(body.inertia) @ blade_rot.T
+
+  blade_mass = float(body.mass[0])
+  mass = link.mass + blade_mass
+  com = (link.mass * np.asarray(link.com) + blade_mass * blade_com) / mass
+  inertia = np.asarray(link.inertia) + blade_inertia
+  for part_mass, part_com in ((link.mass, link.com), (blade_mass, blade_com)):
+    offset = part_com - com
+    inertia += part_mass * (np.dot(offset, offset) * np.eye(3) - np.outer(offset, offset))
+  return replace(link, mass=mass, com=com.tolist(), inertia=inertia.tolist()), center
+
+
 class IiwaModel:
   """Serial 7-DoF chain: inverse dynamics, forward kinematics, CasADi functions."""
 
   def __init__(
     self,
     links: list[Link],
-    ee_pos=robot.EE_SITE_POS,
+    ee_pos=None,
     blade_axis=BLADE_AXIS,
   ):
-    assert links[-1].name == robot.EE_SITE_BODY, "EE site must be on the last link"
-    self.links = links
-    self.ee_pos = [float(x) for x in ee_pos]
+    assert links[-1].name == robot.FLANGE_BODY, "Flange must be on the last link"
+    flange, center = _mount_blade(links[-1])
+    self.links = [*links[:-1], flange]
+    self.ee_pos = [float(x) for x in (center if ee_pos is None else ee_pos)]
     axis = np.asarray(blade_axis, dtype=float)
     self.blade_axis = [float(x) for x in axis / np.linalg.norm(axis)]
 
@@ -334,12 +357,9 @@ class ActuatorModel:
 
 
 def default_joint_pos() -> np.ndarray:
-  """The shared READY pose (flange pointing forward)."""
+  """The RL task's shared ready pose, with the cutting edge facing up."""
   return np.array([robot.READY_JOINT_POS[n] for n in robot.JOINT_NAMES])
 
 
-# A ready pose with the blade already pointing up (axis . z ~ 0.99), blade point
-# at ~(0.59, 0, 0.85). From ``READY_JOINT_POS`` the wrist must swing ~90 deg to
-# get the blade vertical, which the joint velocity limits do not allow in the
-# ~0.4 s window for most of the drop range (see README). Start here instead.
+# Alternate initial pose with the blade's longitudinal axis pointing up.
 BLADE_UP_READY_POS = (0.0, 0.43, 0.0, -1.17, 0.0, -1.52, 0.0)

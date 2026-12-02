@@ -3,9 +3,8 @@
   uv run python -m fruitninja_trajopt.feasibility --n 50 [--ready-pose current]
 
 For random fruit drops from ``FruitDropRange``, runs the planner from the ready
-pose and reports how many fruits have a verified intercept plan. That fraction
-is the ceiling for *any* method on this arm / blade / cut condition: report RL's
-success rate relative to it.
+pose and reports how many fruits this planner finds a verified intercept for
+under the shared RL cut condition.
 """
 
 from __future__ import annotations
@@ -44,7 +43,11 @@ def main() -> None:
   n_ok, times, statuses = 0, [], collections.Counter()
   for i in range(args.n):
     p0 = np.array([rng.uniform(*drop.x), rng.uniform(*drop.y), rng.uniform(*drop.z)])
-    res = plan_intercept(model, act, q0, np.zeros(7), p0, np.zeros(3), cfg, fns)
+    v0 = np.array([
+      rng.uniform(lo, hi) if lo != hi else lo
+      for lo, hi in (drop.vx, drop.vy, drop.vz)
+    ])
+    res = plan_intercept(model, act, q0, np.zeros(7), p0, v0, cfg, fns)
     n_ok += res.success
     times.append(res.plan_time)
     for c in res.candidates:

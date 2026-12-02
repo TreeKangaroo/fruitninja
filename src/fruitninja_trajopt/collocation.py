@@ -13,10 +13,9 @@ Problem (arrival time T fixed, N intervals of h = T / N, h = control period):
             RNEA(q, v, a) + armature * a = Kp (u - q) - Kd v
         Hermite-Simpson defects for q and v (v-dot = a)
         joint position / velocity / torque / PD-target limits
-        cut at time T  (a conservative version of slicing.check_slice):
-            |p_blade(q_N) - p_fruit(T)| <= hit_eps
-            |v_blade(q_N, v_N)|        >= min_speed
-            blade_axis(q_N) . z         >= min_blade_up
+        cut over the final control step, as in slicing.check_slice:
+            the interpolated blade center passes within hit_eps of the fruit
+            blade center displacement divided by h is at least min_speed
 
 The decision variable ``u`` is the joint-position target of the simulator's PD
 actuators, so a plan is executed by sending (a time-average of) ``u`` as actions.
@@ -38,11 +37,8 @@ from fruitninja_trajopt.model import GRAVITY, NJ, ActuatorModel, IiwaModel
 @dataclass
 class TrajOptConfig:
   dt: float = 0.02  # control period; knot spacing (matches the 50 Hz env)
-  # Margins: the sim checks a *step-averaged* blade speed and the PD loop does not
-  # track perfectly, so aim inside the success region of slicing.check_slice.
-  hit_eps: float = 0.5 * slicing.HIT_RADIUS
-  min_speed: float = 1.5 * slicing.MIN_BLADE_SPEED
-  min_blade_up: float = 0.8  # cos(max tilt); the RL success bonus uses 0.7
+  hit_eps: float = slicing.HIT_RADIUS
+  min_speed: float = slicing.MIN_BLADE_SPEED
   vel_scale: float = 0.95  # fraction of the hardware joint velocity limits
   w_tau: float = 1.0
   w_du: float = 1.0
@@ -119,10 +115,11 @@ def make_guess(
   """
   N, T = n_steps, n_steps * cfg.dt
   q0, v0, q_goal = (np.asarray(x, float) for x in (q0, v0, q_goal))
+  jac = model.ee_jacobian_num(q_goal)
   W = np.diag(act.vel_limit)
-  _, S, Vt = np.linalg.svd(model.ee_jacobian_num(q_goal) @ W)
+  _, S, Vt = np.linalg.svd(jac @ W)
   v_end = W @ Vt[0] * (1.3 * cfg.min_speed / S[0])
-  if (model.ee_jacobian_num(q_goal) @ v_end)[2] < 0:  # prefer moving up over down
+  if (jac @ v_end)[2] < 0:  # prefer moving up over down
     v_end = -v_end
   s = np.linspace(0.0, 1.0, N + 1)[:, None]
   q = (
@@ -174,8 +171,11 @@ def solve_fixed_time(
   import casadi as ca
 
   N = n_steps
+  if N < 2:
+    raise ValueError("RL slice detection needs at least two control steps after reset")
   T = N * cfg.dt
   h = cfg.dt
+  p_fruit_prev = fruit_position(fruit_p0, fruit_v0, T - h)
   p_fruit_T = fruit_position(fruit_p0, fruit_v0, T)
   fns = fns or model.casadi_functions()
   id_fn = fns["inverse_dynamics"]
@@ -233,42 +233,46 @@ def solve_fixed_time(
   opti.subject_to(V[:, 0] == col(v0))
 
   # The cut at time T.
+  p_blade_prev = fns["ee_pos"](Q[:, N - 1])
   p_blade = fns["ee_pos"](Q[:, N])
-  v_blade = fns["ee_vel"](Q[:, N], V[:, N])
-  axis = fns["blade_axis"](Q[:, N])
-  opti.subject_to(ca.sumsqr(p_blade - col(p_fruit_T)) <= cfg.hit_eps**2)
-  opti.subject_to(ca.sumsqr(v_blade) >= cfg.min_speed**2)
-  opti.subject_to(axis[2] >= cfg.min_blade_up)
+  rel_prev = p_blade_prev - col(p_fruit_prev)
+  rel_end = p_blade - col(p_fruit_T)
+  # A cut exists if the relative segment enters the hit sphere at any fraction.
+  intercept_fraction = opti.variable()
+  opti.subject_to(opti.bounded(0.0, intercept_fraction, 1.0))
+  rel_intercept = rel_prev + intercept_fraction * (rel_end - rel_prev)
+  blade_vel = (p_blade - p_blade_prev) / h
+  opti.subject_to(
+    ca.sumsqr(rel_intercept / slicing.HIT_RADIUS) <= (cfg.hit_eps / slicing.HIT_RADIUS)**2
+  )
+  opti.subject_to(ca.sumsqr(blade_vel) >= cfg.min_speed**2)
 
   opti.minimize(cost)
   for var, val in ((Q, guess.q), (V, guess.v), (A, guess.a), (U, guess.u), (Ac, guess.a_mid)):
     opti.set_initial(var, val.T)
-
+  opti.set_initial(intercept_fraction, 0.5)
   opti.solver(
     "ipopt",
     {"expand": True, "print_time": False},
     {
       "max_iter": cfg.max_iter,
       "tol": cfg.tol,
+      "bound_relax_factor": 0.0,
       "acceptable_tol": 10 * cfg.tol,
       "print_level": cfg.print_level,
       "sb": "yes",
     },
   )
-
   t0 = time.perf_counter()
   try:
     sol = opti.solve()
     value, stats = sol.value, sol.stats()
-  except RuntimeError:  # infeasible / max iterations: keep the last iterate
+  except RuntimeError:  # Infeasible or max iterations: report the last iterate.
     value, stats = opti.debug.value, opti.stats()
   solve_time = time.perf_counter() - t0
   status = str(stats.get("return_status", "unknown"))
   converged = status in ("Solve_Succeeded", "Solved_To_Acceptable_Level")
-
-  q = np.asarray(value(Q)).reshape(NJ, N + 1).T
-  v = np.asarray(value(V)).reshape(NJ, N + 1).T
-  u = np.asarray(value(U)).reshape(NJ, N + 1).T
+  q, v, u = (np.asarray(value(var)).reshape(NJ, N + 1).T for var in (Q, V, U))
   tau = act.pd_torque(q, v, u)
   plan = Solution(
     success=False,
@@ -299,17 +303,18 @@ def check_plan(
 ) -> dict:
   """Independent numeric check of a plan (does not trust the solver's verdict).
 
-  ``would_slice`` applies the *shared* ``slicing.check_slice`` (true
-  HIT_RADIUS / MIN_BLADE_SPEED) to the last control step of the plan, i.e.
-  what the simulator's ``fruit_sliced`` termination will evaluate.
+  ``would_slice`` applies the shared ``slicing.check_slice`` to the final control
+  step, using the same slice thresholds as the optimization.
   """
   N, dt = plan.n_steps, cfg.dt
   p_b = np.array([model.ee_pos_num(q) for q in plan.q[-2:]])
   p_f = np.array([fruit_position(fruit_p0, fruit_v0, t) for t in plan.t[-2:]])
-  would_slice, closest, speed = slicing.check_slice(p_b[0], p_b[1], p_f[0], p_f[1], dt)
+  would_slice, closest, speed = slicing.check_slice(
+    p_b[0], p_b[1], p_f[0], p_f[1], dt, cfg.hit_eps, cfg.min_speed
+  )
   axis_z = float(model.blade_axis_num(plan.q[-1])[2])
   out = {
-    "would_slice": bool(would_slice),
+    "would_slice": N >= 2 and bool(would_slice),
     "closest_distance": float(closest),
     "blade_speed": float(speed),
     "blade_up": axis_z,
@@ -322,7 +327,6 @@ def check_plan(
   }
   out["ok"] = bool(
     out["would_slice"]
-    and out["blade_up"] >= 0.7 - tol  # the RL success bonus's min_alignment
     and out["max_vel_ratio"] <= 1.0 + tol
     and out["max_torque_ratio"] <= 1.0 + tol
     and out["min_limit_margin"] >= -tol
