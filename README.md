@@ -18,7 +18,7 @@ src/
     assets/iiwa14/              # unmodified MuJoCo Menagerie kuka_iiwa_14
     robot.py                    # iiwa EntityCfg: actuators, limits, ready pose
     blade.py                    # toy blade rigidly mounted on the flange
-    fruit.py                    # fruit sphere + FruitDropRange (where fruit spawns)
+    fruit.py                    # fruit sphere + TRAJECTORIES (where/how fruit spawn)
     slicing.py                  # THE cut condition (numpy or torch)
   fruitninja_rl/
     tasks/
@@ -48,10 +48,25 @@ describes multi.
   drops at reset and each next one follows after a random 0.15–0.6 s gap
   (`SPAWN_INTERVAL_S` in `fruit.py`), about 27 per episode, with up to
   `NUM_FRUIT_SLOTS` = 4 in the air at once (a spawn is skipped while all 4
-  slots are busy). Each drops from rest
-  at a random point in `FruitDropRange` (x 0.45–0.7 m, y ±0.3 m, z 1.4–1.7 m)
-  and falls straight down (~0.55 s). Slicing does **not** end the episode; only
-  the clock does.
+  slots are busy). Each takes ~0.55 s to fall. Slicing does **not** end the
+  episode; only the clock does.
+- **Trajectories** (both variants): each fruit independently picks an entry of
+  `TRAJECTORIES` in `fruit.py`, in proportion to its `weight` (1 each, 0.5 for
+  each `yvel` direction). Axes: x forward from the robot, y sideways, z up.
+
+  | name | release x [m] | release y [m] | release z [m] | velocity [m/s] |
+  |---|---|---|---|---|
+  | `straight` | 0.45–0.70 | ±0.30 | 1.40–1.70 | 0 |
+  | `xvel` | 0.79–0.885 | ±0.30 | 1.40–1.70 | vx -0.75 to -0.50 |
+  | `zvel` | 0.45–0.70 | ±0.30 | 1.40–1.585 | vz -1.5 to 1.5 (up or down) |
+  | `yvel_pos` | 0.45–0.70 | -0.489 to -0.039 | 1.40–1.70 | vy 0.50 to 0.75 |
+  | `yvel_neg` | 0.45–0.70 | 0.039 to 0.489 | 1.40–1.70 | vy -0.75 to -0.50 |
+
+  All peak at 1.4–1.7 m and cross blade height (z = 0.70 m) within
+  x = 0.45–0.70 m, y = ±0.30 m; `zvel` only changes when they get there
+  (0.26–0.60 s after release, vs 0.38–0.45 s). To add a trajectory, add an entry to the dict. To
+  change the mix for a training run:
+  `--env.events.fruit-pool.params.trajectories.xvel.weight 2`.
 - **Fruit lifecycle** (`tasks/mdp/fruit_pool.py`): red while whole, green once
   sliced (it keeps falling), and it disappears when it reaches the floor. Each
   env has `NUM_FRUIT_SLOTS` reusable slots, and each slot has a red and a green
@@ -66,7 +81,7 @@ describes multi.
   velocity, valid flag; zeros for empty slots), last action.
 - **Cut condition** (`fruitninja_common/slicing.py`): within one control step,
   the blade *center* passes within `HIT_RADIUS` (= fruit radius) of the fruit
-  center while moving at ≥ `MIN_BLADE_SPEED` (0.5 m/s). The check uses closest
+  center while the blade itself moves at ≥ `MIN_BLADE_SPEED` (1.0 m/s). The check uses closest
   approach over the step, so fast pass-throughs between steps are not missed. The fruit
   does not collide with the robot.
 - **Rewards:** +10 per fruit sliced and -5 per fruit that hits the floor
@@ -96,6 +111,29 @@ uv run python -m fruitninja_rl.scripts.play --viewer viser \
 
 tensorboard --logdir logs/rsl_rl   # or set logger="wandb" in rl_cfg.py
 ```
+
+## Held-out test set
+
+`eval/test_set_v1.json` is the same fixed test set as on the domain-randomization
+branch (200 settings, seed 0), so scores from both branches are comparable. It
+was ported here so that policies trained on this branch, whose observation has 7
+numbers per fruit instead of 11, can be scored on it. Do not regenerate it.
+
+```bash
+# Score a checkpoint on every suite (deterministic policy, reproducible)
+uv run python -m fruitninja_rl.scripts.eval_test_set \
+    --checkpoint-file logs/rsl_rl/iiwa_slice/<run>/model_<N>.pt \
+    --output logs/eval/<run>.json
+# Only the unrandomized task; --limit 16 for a quick check
+uv run python -m fruitninja_rl.scripts.eval_test_set \
+    --checkpoint-file logs/rsl_rl/iiwa_slice/<run>/model_<N>.pt --suites nominal
+```
+
+Suites: `nominal`, `full`, `only_<group>`, `obs_lag_{1,2,4}`, `act_lag_{1,2,4}`
+(see the docstring of `scripts/eval_test_set.py`). Domain randomization itself
+(`mdp/domain_rand.py`) is ported too and is off by default, so training here is
+unchanged unless a group is switched on, e.g.
+`--env.events.domain-rand.params.latency True`.
 
 ## The blade
 
